@@ -206,6 +206,7 @@ impl UiConfig {
     /// Convert to the core library's `ServerConfig` used to start the server.
     pub fn to_server_config(&self) -> macrdp_core::ServerConfig {
         macrdp_core::ServerConfig {
+            bind_address: None,
             port: self.port,
             frame_rate: self.frame_rate,
             width: 0,  // auto-detect
@@ -223,7 +224,9 @@ impl UiConfig {
             quality: None,
             encoder: Some(self.encoder.clone()),
             chroma_mode: Some(self.chroma_mode.clone()),
+            gfx_enabled: true,
             resolution: Some(self.resolution.clone()),
+            dynamic_resolution: None,
             show_cursor: Some(self.show_cursor),
             cursor_mode: None,
             bitrate_mbps: Some(self.bitrate_mbps),

@@ -59,10 +59,10 @@ impl Sequence for ChannelConnectionSequence {
     fn next_pdu_hint(&self) -> Option<&dyn ironrdp_pdu::PduHint> {
         match &self.state {
             ChannelConnectionState::Consumed => None,
-            ChannelConnectionState::WaitErectDomainRequest => Some(&ironrdp_pdu::X224_HINT),
-            ChannelConnectionState::WaitAttachUserRequest => Some(&ironrdp_pdu::X224_HINT),
+            ChannelConnectionState::WaitErectDomainRequest => Some(&crate::CheckedRdpHint::X224),
+            ChannelConnectionState::WaitAttachUserRequest => Some(&crate::CheckedRdpHint::X224),
             ChannelConnectionState::SendAttachUserConfirm => None,
-            ChannelConnectionState::WaitChannelJoinRequest { .. } => Some(&ironrdp_pdu::X224_HINT),
+            ChannelConnectionState::WaitChannelJoinRequest { .. } => Some(&crate::CheckedRdpHint::X224),
             ChannelConnectionState::SendChannelJoinConfirm { .. } => None,
             ChannelConnectionState::AllJoined => None,
         }

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use bytes::Bytes;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, DisplayUpdate, GfxFrameUpdate, GfxUncompressedUpdate,
+    BitmapUpdate, DesktopSize, DisplayControlMonitorLayout, DisplayUpdate, GfxFrameUpdate, GfxUncompressedUpdate,
     PixelFormat as RdpPixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     UncompressedRect, gfx::GfxState,
 };
@@ -27,11 +27,14 @@ const UNCOMPRESSED_MAX_PIXELS: u32 = 65536;
 pub struct MacDisplay {
     width: u16,
     height: u16,
+    initial_size: DesktopSize,
     /// Maximum resolution (auto-detected or configured). Client cannot exceed this.
     max_width: u16,
     max_height: u16,
     /// Whether resolution is fixed by config (true) or follows client (false)
     fixed_resolution: bool,
+    dynamic_resolution: bool,
+    gfx_enabled: bool,
     frame_rate: u32,
     quality: Quality,
     encoder_pref: macrdp_encode::EncoderPreference,
@@ -58,6 +61,8 @@ impl MacDisplay {
     pub fn new(
         width: u16, height: u16,
         fixed_resolution: bool,
+        dynamic_resolution: bool,
+        gfx_enabled: bool,
         frame_rate: u32, quality: Quality,
         encoder_pref: macrdp_encode::EncoderPreference,
         mode_444: bool,
@@ -81,8 +86,11 @@ impl MacDisplay {
             .unwrap_or((width.max(3840), height.max(2160)));
         Self {
             width, height,
+            initial_size: DesktopSize { width, height },
             max_width: max_w, max_height: max_h,
             fixed_resolution,
+            dynamic_resolution,
+            gfx_enabled,
             frame_rate, quality, encoder_pref, mode_444, show_cursor, cursor_pdu, bitrate_override, base_bitrate, gfx_state,
             coord_mapper,
             shared_audio_tx,
@@ -124,6 +132,30 @@ impl RdpServerDisplay for MacDisplay {
         DesktopSize { width: self.width, height: self.height }
     }
 
+    async fn initial_size(&mut self) -> DesktopSize {
+        self.initial_size
+    }
+
+    fn reset_session_size(&mut self) {
+        self.apply_resize(self.initial_size.width, self.initial_size.height, "new-session");
+    }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        if !self.dynamic_resolution {
+            return;
+        }
+        let Some(monitor) = layout.monitors().iter().find(|monitor| monitor.is_primary()) else {
+            return;
+        };
+        let (width, height) = monitor.dimensions();
+        // Cap requests at the capture limit and use even dimensions for the NV12/AVC420 path.
+        let width = (width.min(u32::from(self.max_width)) & !1) as u16;
+        let height = (height.min(u32::from(self.max_height)) & !1) as u16;
+        if width >= 200 && height >= 200 {
+            self.apply_resize(width, height, "display-control");
+        }
+    }
+
     fn request_resize(&mut self, width: u16, height: u16) {
         if self.fixed_resolution {
             tracing::debug!("Ignoring resize request — resolution is fixed by config");
@@ -134,6 +166,7 @@ impl RdpServerDisplay for MacDisplay {
 
     fn set_size(&mut self, width: u16, height: u16) {
         self.apply_resize(width, height, "server-config");
+        self.initial_size = DesktopSize { width: self.width, height: self.height };
         self.fixed_resolution = true;
     }
 
@@ -176,7 +209,7 @@ impl RdpServerDisplay for MacDisplay {
             bitrate: self.base_bitrate,
             max_qp,
         };
-        let encoder = build_encoder(enc_params);
+        let encoder = if self.gfx_enabled { build_encoder(enc_params) } else { None };
         if encoder.is_some() {
             tracing::info!("H.264 encoder available — will use GFX path when client supports it");
         }
@@ -207,9 +240,9 @@ impl RdpServerDisplay for MacDisplay {
             }
         };
 
-        let (peer_addr, max_pointer, suppress_notify) = {
+        let (peer_addr, max_pointer, output_notify) = {
             let gfx = self.gfx_state.lock().unwrap();
-            (gfx.peer_addr, gfx.max_pointer_size as usize, Arc::clone(&gfx.suppress_notify))
+            (gfx.peer_addr, gfx.max_pointer_size as usize, Arc::clone(&gfx.output_notify))
         };
         let network = peer_addr
             .map(|ip| NetworkQuality::from_ip(is_private_ip(ip)))
@@ -223,6 +256,7 @@ impl RdpServerDisplay for MacDisplay {
         Ok(Box::new(MacDisplayUpdates {
             capturer,
             cursor,
+            coord_mapper: self.coord_mapper.clone(),
             capture_config,
             encoder,
             enc_params,
@@ -245,7 +279,7 @@ impl RdpServerDisplay for MacDisplay {
             last_sck_retry: None,
             shared_audio_tx: self.shared_audio_tx.clone(),
             suppressed: false,
-            suppress_notify,
+            output_notify,
             cache_unsent: false,
             encode_fail_streak: 0,
             last_set_bitrate: self.base_bitrate,
@@ -336,6 +370,7 @@ struct MacDisplayUpdates {
     capturer: Option<ScreenCapturer>,
     /// Client-side cursor: pointer PDU on shape change (None = cursor is in the video frame).
     cursor: Option<CursorWatcher>,
+    coord_mapper: MouseCoordMapper,
     capture_config: CaptureConfig,
     encoder: Option<Box<dyn VideoEncoder>>,
     /// Parameters the encoder was built with — used to rebuild it after a panic/cancel.
@@ -375,12 +410,9 @@ struct MacDisplayUpdates {
     shared_audio_tx: Option<SharedAudioTx>,
     /// Mirror of `GfxState::output_suppressed` as last seen by this stream (edge detection).
     suppressed: bool,
-    /// `GfxState::suppress_notify`: wakes the suppressed wait as soon as the client allows
-    /// output again (a static desktop may not produce any capture event to piggyback on).
-    suppress_notify: Arc<tokio::sync::Notify>,
-    /// `last_frame_cache` holds a frame the client never received (skipped for overload / ACK
-    /// backlog / throttle / GFX still negotiating). Flushed by `flush_unsent_cache` once the
-    /// desktop is idle or the wait times out — SCK never resends an unchanged frame.
+    /// Wakes the capture wait when the client changes output state or requests a repaint.
+    output_notify: Arc<tokio::sync::Notify>,
+    /// The cached frame needs to be sent because it was skipped or the client requested a repaint.
     cache_unsent: bool,
     /// Consecutive `Err` results from the encoder; `ENCODE_FAIL_REBUILD` of them rebuild it.
     encode_fail_streak: u32,
@@ -445,15 +477,14 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                 self.flush_fail_streak = 0;
                 self.next_flush_at = Instant::now();
             }
-            // Suppress Output edge detection (SCK delivers Idle events even when the desktop is
-            // static, so this runs at least once per capture interval — ≤ 1 s while suppressed).
-            self.sync_suppressed().await;
+            self.sync_output_state().await;
             self.switch_to_gfx_if_negotiated();
             // Calculate timeout for idle IDR keepalive.
             // If we have a cached frame and are in idle state, wait at most until
             // the next IDR keepalive is due instead of blocking forever.
-            // Also the path that repaints the client right after suppression ends.
-            let idle_deadline = if self.idle_frame_count > 0 && self.last_frame_cache.is_some() && !self.suppressed {
+            let idle_deadline = if self.idle_frame_count > 0 && self.last_frame_cache.is_some()
+                && !self.suppressed && !self.cache_unsent
+            {
                 let elapsed = self.last_idr_time.elapsed();
                 if elapsed >= IDLE_IDR_INTERVAL {
                     // IDR keepalive is overdue — send it immediately
@@ -490,6 +521,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
             let event = if let Some(timeout) = idle_deadline {
                 let waited = tokio::select! {
                     biased;
+                    _ = self.output_notify.notified() => continue,
                     p = cursor_changed => Err(p),
                     r = tokio::time::timeout(timeout, next_capture_event(cap)) => Ok(r),
                 };
@@ -518,13 +550,10 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                     }
                 }
             } else {
-                // Only this branch runs while suppressed (`idle_deadline` is None then), so the
-                // Notify wake lives here: `continue` re-runs `sync_suppressed` right away.
-                // A permit left over from the suppress edge just costs one spurious loop.
                 let waited = tokio::select! {
                     biased;
+                    _ = self.output_notify.notified() => continue,
                     p = cursor_changed => Err(p),
-                    _ = self.suppress_notify.notified(), if self.suppressed => continue,
                     r = next_capture_event(cap) => Ok(r),
                 };
                 match waited {
@@ -559,7 +588,7 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
                         let target_fps = self.bitrate_ctrl.target_fps();
                         if self.last_applied_fps != target_fps {
                             // While suppressed the capturer stays at 1 fps; the restore edge
-                            // in `sync_suppressed` applies `last_applied_fps`.
+                            // in `sync_output_state` applies `last_applied_fps`.
                             if !self.suppressed {
                                 let _ = set_fps_with_timeout(self.capturer.as_ref(), target_fps).await;
                             }
@@ -613,29 +642,31 @@ impl RdpServerDisplayUpdates for MacDisplayUpdates {
 }
 
 impl MacDisplayUpdates {
-    /// Mirror `GfxState::output_suppressed` and act on the edges: suppressed → capture at
-    /// 1 fps and stop encoding (frames are still cached); restored → previous fps and an
-    /// immediate IDR from the cache (idle-IDR path) plus a keyframe for the next live frame.
-    async fn sync_suppressed(&mut self) {
-        let suppressed = self.gfx_state.lock().unwrap().output_suppressed;
-        if suppressed == self.suppressed {
+    /// Apply client output changes and schedule a full repaint for restore or Refresh Rectangle.
+    async fn sync_output_state(&mut self) {
+        let (suppressed, refresh_requested) = {
+            let mut state = self.gfx_state.lock().unwrap();
+            (state.output_suppressed, std::mem::take(&mut state.refresh_requested))
+        };
+        let changed = self.suppressed != suppressed;
+        if changed {
+            self.suppressed = suppressed;
+            let fps = if suppressed { 1 } else { self.last_applied_fps };
+            tracing::info!(suppressed, fps, "Applying client display output state");
+            if let Err(error) = set_fps_with_timeout(self.capturer.as_ref(), fps).await {
+                tracing::warn!(%error, fps, "Failed to update frame rate for client output state");
+            }
+        }
+        if suppressed {
             return;
         }
-        self.suppressed = suppressed;
-        if suppressed {
-            tracing::info!("Client suppressed output — encoding paused, capture at 1 fps");
-            if let Err(e) = set_fps_with_timeout(self.capturer.as_ref(), 1).await {
-                tracing::warn!("Failed to lower frame rate for suppressed output: {e}");
-            }
-        } else {
-            tracing::info!(fps = self.last_applied_fps, "Client restored output — resuming with keyframe");
-            if let Err(e) = set_fps_with_timeout(self.capturer.as_ref(), self.last_applied_fps).await {
-                tracing::warn!("Failed to restore frame rate after suppressed output: {e}");
-            }
+        if refresh_requested {
+            tracing::debug!("Client requested a display repaint (Refresh Rectangle)");
+        }
+        if changed || refresh_requested {
             self.keyframe_requested = true;
             if self.last_frame_cache.is_some() {
-                self.idle_frame_count = self.idle_frame_count.max(1);
-                self.last_idr_time = Instant::now().checked_sub(IDLE_IDR_INTERVAL).unwrap_or(self.session_start);
+                self.cache_unsent = true;
             }
         }
     }
@@ -682,7 +713,7 @@ impl MacDisplayUpdates {
     /// fallback, exactly as a live frame would go). `None` = not possible yet; retried on the
     /// next idle event / `CACHE_FLUSH_RETRY`.
     async fn flush_unsent_cache(&mut self) -> Result<Option<DisplayUpdate>> {
-        if !self.cache_unsent || self.suppressed || self.bitmap_fallback || Instant::now() < self.next_flush_at {
+        if !self.cache_unsent || self.suppressed || Instant::now() < self.next_flush_at {
             return Ok(None);
         }
         let (ready, avc, ack_backlog) = {
@@ -692,7 +723,7 @@ impl MacDisplayUpdates {
         // GFX still negotiating: `encode_and_send` would only re-cache the frame. After the
         // timeout it latches the bitmap fallback (and BGRA capture) and paints the frame, so a
         // static desktop does not stay black.
-        if !ready && self.encoder.is_some() && self.session_start.elapsed() < GFX_NEGOTIATE_TIMEOUT {
+        if !self.bitmap_fallback && !ready && self.encoder.is_some() && self.session_start.elapsed() < GFX_NEGOTIATE_TIMEOUT {
             return Ok(None);
         }
         // ACK backlog: `encode_and_send` would skip anyway — do not burn the skip streak on the
@@ -718,7 +749,7 @@ impl MacDisplayUpdates {
             CachedFrame::Bgra { data, width, height, stride } => (FrameData::Raw(data.clone()), *width, *height, *stride),
             CachedFrame::PixelBuffer(buf, w, h) => (FrameData::PixelBuffer(buf.clone_ref()), *w, *h, 0),
         };
-        Some(CapturedFrame { width, height, data, stride, timestamp_us: 0, dirty_rects: Vec::new() })
+        Some(CapturedFrame { width, height, content_rect: None, data, stride, timestamp_us: 0, dirty_rects: Vec::new() })
     }
 
     /// `set_bitrate` only when the value changed (VT/OpenH264 property writes are not free).
@@ -750,7 +781,10 @@ impl MacDisplayUpdates {
                 }
             }
             // Throttle to the configured fps on both the success and the failure path.
-            tokio::time::sleep(fallback.frame_interval()).await;
+            tokio::select! {
+                _ = self.output_notify.notified() => return Ok(None),
+                _ = tokio::time::sleep(fallback.frame_interval()) => {}
+            }
             if let Some(cg_frame) = fallback.capture_frame() {
                 return self.encode_and_send(cg_frame).await;
             }
@@ -1056,6 +1090,9 @@ impl MacDisplayUpdates {
     }
 
     async fn encode_and_send(&mut self, mut frame: CapturedFrame) -> Result<Option<DisplayUpdate>> {
+        if let Some(rect) = frame.content_rect.take() {
+            self.coord_mapper.update_capture_rect(frame.width, frame.height, rect);
+        }
         // A skipped frame's changes are still missing on the client: partial rects from this
         // frame would leave them stale forever, so force a whole-frame update.
         if self.cache_unsent {

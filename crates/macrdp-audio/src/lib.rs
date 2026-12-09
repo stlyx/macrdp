@@ -75,6 +75,7 @@ pub fn find_matching_format(
 pub struct MacAudioHandler {
     formats: Vec<AudioFormat>,
     selected_format: Option<usize>,
+    capture_feed: Option<(SharedAudioTx, tokio::task::JoinHandle<()>)>,
 }
 
 impl fmt::Debug for MacAudioHandler {
@@ -102,6 +103,7 @@ impl MacAudioHandler {
         Self {
             formats,
             selected_format: None,
+            capture_feed: None,
         }
     }
 }
@@ -121,6 +123,15 @@ impl RdpsndServerHandler for MacAudioHandler {
     fn stop(&mut self) {
         tracing::info!("Audio stopped");
         self.selected_format = None;
+    }
+}
+
+impl Drop for MacAudioHandler {
+    fn drop(&mut self) {
+        if let Some((shared_tx, task)) = self.capture_feed.take() {
+            task.abort();
+            shared_tx.lock().unwrap().take();
+        }
     }
 }
 
@@ -168,9 +179,10 @@ impl SoundServerFactory for MacAudioFactory {
         // Store the new sender so the display capturer uses it
         *self.shared_tx.lock().unwrap() = Some(tx);
 
-        tokio::spawn(audio_loop(rx, sender, frame_size_interleaved, channels, sample_rate));
-
-        Box::new(MacAudioHandler::new(sample_rate, channels))
+        let task = tokio::spawn(audio_loop(rx, sender, frame_size_interleaved, channels, sample_rate));
+        let mut handler = MacAudioHandler::new(sample_rate, channels);
+        handler.capture_feed = Some((self.shared_tx.clone(), task));
+        Box::new(handler)
     }
 }
 

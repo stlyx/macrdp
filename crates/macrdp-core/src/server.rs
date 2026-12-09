@@ -36,7 +36,7 @@ pub fn resolve_resolution(
     }
 }
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
@@ -178,11 +178,11 @@ struct ServerThreadArgs {
 
 /// Try to bind to the given address. If the port is in use, try the next 99 ports.
 /// Returns the successfully bound TcpListener and the actual port.
-fn find_available_port(addr: &str, preferred_port: u16) -> Result<(TcpListener, u16)> {
+fn find_available_port(addr: IpAddr, preferred_port: u16) -> Result<(TcpListener, u16)> {
     for offset in 0..100u16 {
         let port = preferred_port.checked_add(offset)
             .context("Port number overflow")?;
-        let bind_addr = format!("{addr}:{port}");
+        let bind_addr = SocketAddr::new(addr, port);
         match TcpListener::bind(&bind_addr) {
             Ok(listener) => {
                 if offset > 0 {
@@ -295,7 +295,8 @@ pub async fn start_server_with_perf(
     let gfx_state = Arc::new(Mutex::new(GfxState::new(width, height, mode_444)));
     gfx_state.lock().unwrap().max_qp = config.max_qp;
 
-    let (listener, port) = find_available_port("0.0.0.0", config.port)?;
+    let bind_ip = config.bind_address.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+    let (listener, port) = find_available_port(bind_ip, config.port)?;
     let bind_addr = listener.local_addr()?;
     // Drop listener so the RDP server can rebind the same port.
     // IronRDP's RdpServer::with_addr() binds its own socket; we cannot pass
@@ -483,6 +484,7 @@ fn run_server_thread(args: ServerThreadArgs) {
         // Create display
         let res_fixed = args.config.resolution.as_deref().unwrap_or("auto") != "auto";
         let fixed_resolution = (args.config.width > 0 && args.config.height > 0) || res_fixed;
+        let dynamic_resolution = args.config.dynamic_resolution.unwrap_or(!fixed_resolution);
         let bitrate_override = args.config.bitrate_mbps.map(|mbps| mbps * 1_000_000);
         let show_cursor = args.config.show_cursor.unwrap_or(true);
         let cursor_pdu = show_cursor && args.config.cursor_mode.as_deref() != Some("embedded");
@@ -490,6 +492,8 @@ fn run_server_thread(args: ServerThreadArgs) {
             args.width,
             args.height,
             fixed_resolution,
+            dynamic_resolution,
+            args.config.gfx_enabled,
             args.config.frame_rate,
             args.quality,
             args.encoder_pref,
@@ -515,6 +519,7 @@ fn run_server_thread(args: ServerThreadArgs) {
             .build();
 
         server.set_gfx_state(Arc::clone(&args.gfx_state));
+        server.set_gfx_enabled(args.config.gfx_enabled);
 
         // Credentials
         let (username, password) = match (&args.config.username, &args.config.password) {

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use core_graphics::access::ScreenCaptureAccess;
+use objc2::runtime::AnyObject;
+use objc2_core_foundation::CFString;
 use screencapturekit::cv::{CVPixelBuffer, CVPixelBufferLockFlags};
 use screencapturekit::prelude::*;
 use screencapturekit::stream::configuration::{AudioChannelCount, AudioSampleRate};
@@ -99,6 +101,8 @@ pub enum CaptureEvent {
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
+    /// Desktop content in output pixels, excluding padding added by the capture API.
+    pub content_rect: Option<Rect>,
     pub data: FrameData,
     /// Bytes per row (valid for FrameData::Raw only)
     pub stride: usize,
@@ -436,6 +440,24 @@ impl SCStreamOutputTrait for AudioOutputHandler {
     }
 }
 
+fn frame_content_rect(sample: &CMSampleBuffer, width: u32, height: u32) -> Option<Rect> {
+    let rect = sample.content_rect()?;
+    // ScreenCaptureKit reports the content rect in points even for a pixel-sized output buffer.
+    let scale = sample.scale_factor()?;
+    let left = (rect.x * scale).round();
+    let top = (rect.y * scale).round();
+    let right = ((rect.x + rect.width) * scale).round();
+    let bottom = ((rect.y + rect.height) * scale).round();
+    (left >= 0.0 && top >= 0.0 && right > left && bottom > top
+        && right <= f64::from(width) && bottom <= f64::from(height))
+        .then(|| Rect {
+            x: left as u32,
+            y: top as u32,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        })
+}
+
 fn extract_frame(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
     use screencapturekit::cm::SCFrameStatus;
 
@@ -493,6 +515,7 @@ fn extract_frame(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
     Some(CaptureEvent::Frame(CapturedFrame {
         width,
         height,
+        content_rect: frame_content_rect(sample, width, height),
         data: FrameData::Raw(data),
         stride,
         timestamp_us,
@@ -556,6 +579,7 @@ fn extract_frame_nv12(sample: &CMSampleBuffer) -> Option<CaptureEvent> {
     Some(CaptureEvent::Frame(CapturedFrame {
         width,
         height,
+        content_rect: frame_content_rect(sample, width, height),
         data: FrameData::PixelBuffer(safe_buf),
         stride: 0, // Not applicable for NV12 PixelBuffer mode
         timestamp_us,
@@ -602,6 +626,37 @@ pub fn detect_cg_display_size() -> Result<(u32, u32)> {
         anyhow::bail!("CGDisplay returned zero bounds");
     }
     Ok((w, h))
+}
+
+// ScreenCaptureKit's color properties borrow the CFStrings. The Rust wrapper
+// builds temporary strings for its setters, which can be gone by stream init.
+// Use CoreGraphics constants so they remain valid across configuration copies.
+fn configure_stream_colors(config: &SCStreamConfiguration) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        static kCGDisplayStreamYCbCrMatrix_ITU_R_601_4: *const CFString;
+        static kCGColorSpaceSRGB: *const CFString;
+    }
+
+    // SAFETY: screencapturekit 1.5 represents this wrapper as a transparent
+    // retained SCStreamConfiguration pointer. Both CFStrings are process constants.
+    unsafe {
+        let object = *(config as *const SCStreamConfiguration).cast::<*mut AnyObject>();
+        let () = objc2::msg_send![object, setColorMatrix: kCGDisplayStreamYCbCrMatrix_ITU_R_601_4];
+        let () = objc2::msg_send![object, setColorSpaceName: kCGColorSpaceSRGB];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_color_configuration_can_be_copied() {
+    let config = SCStreamConfiguration::new().with_pixel_format(PixelFormat::YCbCr_420f);
+    configure_stream_colors(&config);
+    // SAFETY: The configuration owns this Objective-C object through the copy call.
+    unsafe {
+        let object = *(&config as *const SCStreamConfiguration).cast::<*mut AnyObject>();
+        let _copy: objc2::rc::Retained<AnyObject> = objc2::msg_send![object, copy];
+    }
 }
 
 impl ScreenCapturer {
@@ -658,10 +713,6 @@ impl ScreenCapturer {
             // the newest one waiting in the slot), so 4 always leaves SCK one to write into;
             // anything less starves the pool and SCK drops frames.
             .with_queue_depth(4)
-            // Match the encoder: BT.601 matrix, sRGB primaries.
-            // Values are the CFString contents of kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 / kCGColorSpaceSRGB.
-            .with_color_matrix("ITU_R_601_4")
-            .with_color_space_name("kCGColorSpaceSRGB")
             .with_minimum_frame_interval(&frame_interval)
             .with_pixel_format(match config.pixel_format {
                 // Must match the encoder session's NV12 tag (see `K_CV_PIXEL_FORMAT_NV12` in
@@ -675,6 +726,7 @@ impl ScreenCapturer {
             .with_sample_rate(AudioSampleRate::Rate48000)
             .with_channel_count(AudioChannelCount::Stereo)
             .with_excludes_current_process_audio(true);
+        configure_stream_colors(&stream_config);
 
         // One "latest wins" slot for capture events: the consumer only ever wants the newest
         // frame, so a deeper buffer just holds stale IOSurfaces. SCK does not resend a frame
@@ -837,6 +889,7 @@ impl CgFallbackCapturer {
         Some(CapturedFrame {
             width: target_w,
             height: target_h,
+            content_rect: Some(Rect { x: 0, y: 0, width: target_w, height: target_h }),
             data: FrameData::Raw(Bytes::from(raw)),
             stride,
             timestamp_us: std::time::SystemTime::now()

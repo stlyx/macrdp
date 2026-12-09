@@ -1,4 +1,4 @@
-use core::mem;
+use core::{any::TypeId, mem};
 
 use ironrdp_connector::{
     encode_x224_packet, general_err, reason_err, ConnectorError, ConnectorErrorExt as _, ConnectorResult, DesktopSize,
@@ -10,7 +10,7 @@ use ironrdp_pdu::nego::SecurityProtocol;
 use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{StaticChannelSet, SvcServerProcessor};
 use pdu::rdp::capability_sets::CapabilitySet;
-use pdu::rdp::client_info::Credentials;
+use pdu::rdp::client_info::{ClientInfoFlags, Credentials};
 use pdu::rdp::headers::ShareControlPdu;
 use pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use pdu::rdp::server_license::{LicensePdu, LicensingErrorMessage};
@@ -24,6 +24,30 @@ use crate::util::{self, wrap_share_data};
 const IO_CHANNEL_ID: u16 = 1003;
 const USER_CHANNEL_ID: u16 = 1002;
 
+fn normalize_guacamole_cookie(packet: &[u8]) -> Option<Vec<u8>> {
+    const COOKIE_OFFSET: usize = 11; // TPKT (4) + X.224 Connection Request (7)
+    const GUACAMOLE_COOKIE: &[u8] = b"Cookie: mastshash=";
+    const RDP_COOKIE: &[u8] = b"Cookie: mstshash=";
+
+    let cookie_and_options = packet.get(COOKIE_OFFSET..)?.strip_prefix(GUACAMOLE_COOKIE)?;
+    if !packet.starts_with(&[3, 0])
+        || packet[5] != 0xe0
+        || usize::from(packet[4]) + 5 != packet.len()
+        || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
+        || !cookie_and_options.windows(2).any(|bytes| bytes == b"\r\n")
+    {
+        return None;
+    }
+
+    let mut normalized = packet[..COOKIE_OFFSET].to_vec();
+    normalized.extend_from_slice(RDP_COOKIE);
+    normalized.extend_from_slice(cookie_and_options);
+    let length = u16::try_from(normalized.len()).ok()?;
+    normalized[2..4].copy_from_slice(&length.to_be_bytes());
+    normalized[4] -= 1;
+    Some(normalized)
+}
+
 pub struct Acceptor {
     pub(crate) state: AcceptorState,
     security: SecurityProtocol,
@@ -32,8 +56,10 @@ pub struct Acceptor {
     desktop_size: DesktopSize,
     server_capabilities: Vec<CapabilitySet>,
     static_channels: StaticChannelSet,
+    deferred_channels: Vec<(gcc::ChannelName, TypeId)>,
     saved_for_reactivation: AcceptorState,
     pub(crate) creds: Option<Credentials>,
+    client_info_flags: ClientInfoFlags,
     reactivation: bool,
 }
 
@@ -44,6 +70,7 @@ pub struct AcceptorResult {
     pub input_events: Vec<Vec<u8>>,
     pub user_channel_id: u16,
     pub io_channel_id: u16,
+    pub client_info_flags: ClientInfoFlags,
     pub reactivation: bool,
 }
 
@@ -62,8 +89,10 @@ impl Acceptor {
             desktop_size,
             server_capabilities: capabilities,
             static_channels: StaticChannelSet::new(),
+            deferred_channels: Vec::new(),
             saved_for_reactivation: Default::default(),
             creds,
+            client_info_flags: ClientInfoFlags::empty(),
             reactivation: false,
         }
     }
@@ -103,8 +132,10 @@ impl Acceptor {
             desktop_size,
             server_capabilities: consumed.server_capabilities,
             static_channels,
+            deferred_channels: Vec::new(),
             saved_for_reactivation,
             creds: consumed.creds,
+            client_info_flags: consumed.client_info_flags,
             reactivation: true,
         })
     }
@@ -114,6 +145,11 @@ impl Acceptor {
         T: SvcServerProcessor + 'static,
     {
         self.static_channels.insert(channel);
+    }
+
+    /// Negotiate a channel ID now and insert its processor into the result after acceptance.
+    pub fn defer_static_channel<T: SvcServerProcessor + 'static>(&mut self, name: gcc::ChannelName) {
+        self.deferred_channels.push((name, TypeId::of::<T>()));
     }
 
     pub fn reached_security_upgrade(&self) -> Option<SecurityProtocol> {
@@ -158,6 +194,7 @@ impl Acceptor {
                 input_events,
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
+                client_info_flags: self.client_info_flags,
                 reactivation: self.reactivation,
             }),
             previous_state => {
@@ -272,19 +309,19 @@ impl Sequence for Acceptor {
     fn next_pdu_hint(&self) -> Option<&dyn pdu::PduHint> {
         match &self.state {
             AcceptorState::Consumed => None,
-            AcceptorState::InitiationWaitRequest => Some(&pdu::X224_HINT),
+            AcceptorState::InitiationWaitRequest => Some(&crate::CheckedRdpHint::X224),
             AcceptorState::InitiationSendConfirm { .. } => None,
             AcceptorState::SecurityUpgrade { .. } => None,
             AcceptorState::Credssp { .. } => None,
-            AcceptorState::BasicSettingsWaitInitial { .. } => Some(&pdu::X224_HINT),
+            AcceptorState::BasicSettingsWaitInitial { .. } => Some(&crate::CheckedRdpHint::X224),
             AcceptorState::BasicSettingsSendResponse { .. } => None,
             AcceptorState::ChannelConnection { connection, .. } => connection.next_pdu_hint(),
             AcceptorState::RdpSecurityCommencement { .. } => None,
-            AcceptorState::SecureSettingsExchange { .. } => Some(&pdu::X224_HINT),
+            AcceptorState::SecureSettingsExchange { .. } => Some(&crate::CheckedRdpHint::X224),
             AcceptorState::LicensingExchange { .. } => None,
             AcceptorState::CapabilitiesSendServer { .. } => None,
             AcceptorState::MonitorLayoutSend { .. } => None,
-            AcceptorState::CapabilitiesWaitConfirm { .. } => Some(&pdu::X224_HINT),
+            AcceptorState::CapabilitiesWaitConfirm { .. } => Some(&crate::CheckedRdpHint::X224),
             AcceptorState::ConnectionFinalization { finalization, .. } => finalization.next_pdu_hint(),
             AcceptorState::Accepted { .. } => None,
         }
@@ -299,7 +336,11 @@ impl Sequence for Acceptor {
 
         let (written, next_state) = match prev_state {
             AcceptorState::InitiationWaitRequest => {
-                let connection_request = decode::<X224<nego::ConnectionRequest>>(input)
+                let normalized = normalize_guacamole_cookie(input);
+                if normalized.is_some() {
+                    debug!("Normalized Guacamole X.224 cookie prefix");
+                }
+                let connection_request = decode::<X224<nego::ConnectionRequest>>(normalized.as_deref().unwrap_or(input))
                     .map_err(ConnectorError::decode)
                     .map(|p| p.0)?;
 
@@ -397,9 +438,16 @@ impl Sequence for Acceptor {
                             .channels
                             .into_iter()
                             .map(|c| {
-                                self.static_channels
+                                let type_id = self.static_channels
                                     .get_by_channel_name(&c.name)
-                                    .map(|(type_id, _)| (type_id, c))
+                                    .map(|(type_id, _)| type_id)
+                                    .or_else(|| {
+                                        self.deferred_channels
+                                            .iter()
+                                            .find(|(name, _)| *name == c.name)
+                                            .map(|(_, type_id)| *type_id)
+                                    });
+                                type_id.map(|type_id| (type_id, c))
                             })
                             .collect()
                     })
@@ -525,7 +573,8 @@ impl Sequence for Acceptor {
                 let client_info: rdp::ClientInfoPdu =
                     decode(data.user_data.as_ref()).map_err(ConnectorError::decode)?;
 
-                debug!(message = ?client_info, "Received");
+                debug!("Received Client Info PDU");
+                self.client_info_flags = client_info.client_info.flags;
 
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
@@ -538,14 +587,10 @@ impl Sequence for Acceptor {
                         "Credential check (non-hybrid)"
                     );
 
-                    // Compare username and password only, ignore domain mismatch.
-                    // Accept empty client password — Windows mstsc sends empty creds on
-                    // first connect before prompting the user. Rejecting causes mstsc to
-                    // show an error instead of a login dialog.
                     let creds_match = self.creds.as_ref().is_some_and(|server_creds| {
-                        creds.password.is_empty()
-                            || (server_creds.username == creds.username
-                                && server_creds.password == creds.password)
+                        !server_creds.password.is_empty()
+                            && server_creds.username == creds.username
+                            && server_creds.password == creds.password
                     });
 
                     if !creds_match {
@@ -553,10 +598,6 @@ impl Sequence for Acceptor {
                             client_user = %creds.username,
                             client_domain = ?creds.domain,
                             server_user = ?self.creds.as_ref().map(|c| &c.username),
-                            client_pass_len = creds.password.len(),
-                            server_pass_len = ?self.creds.as_ref().map(|c| c.password.len()),
-                            client_pass_bytes = ?creds.password.as_bytes(),
-                            server_pass_bytes = ?self.creds.as_ref().map(|c| c.password.as_bytes()),
                             "Credential mismatch — rejecting"
                         );
                         let info = ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
@@ -704,6 +745,10 @@ impl Sequence for Acceptor {
 
                         let ShareControlPdu::ClientConfirmActive(confirm) = capabilities_confirm.share_control_pdu
                         else {
+                            if self.reactivation {
+                                self.state = prev_state;
+                                return Ok(Written::Nothing);
+                            }
                             return Err(ConnectorError::general("expected client confirm active"));
                         };
 

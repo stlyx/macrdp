@@ -1,14 +1,11 @@
 use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use macrdp_capture::Rect;
 use macrdp_input::{KeyboardInjector, MouseButton, MouseInjector};
 use std::sync::{Arc, Mutex};
 
 /// Maps RDP desktop coordinates to macOS logical coordinates.
 ///
-/// Completely independent of capture/encode resolution — only cares about
-/// the RDP desktop size (what the client thinks) and the macOS CG logical
-/// display size (what CGEvent expects).
-///
-/// Formula: `mac = rdp × cg_logical ÷ rdp_desktop`
+/// Scale relative to the captured content so letterbox padding does not shift clicks.
 #[derive(Debug, Clone)]
 pub struct MouseCoordMapper(Arc<Mutex<CoordState>>);
 
@@ -16,8 +13,9 @@ pub struct MouseCoordMapper(Arc<Mutex<CoordState>>);
 struct CoordState {
     logical_w: f64,
     logical_h: f64,
-    rdp_w: f64,
-    rdp_h: f64,
+    rdp_w: u16,
+    rdp_h: u16,
+    content_rect: Option<Rect>,
 }
 
 impl MouseCoordMapper {
@@ -29,37 +27,62 @@ impl MouseCoordMapper {
         Self(Arc::new(Mutex::new(CoordState {
             logical_w: logical_w as f64,
             logical_h: logical_h as f64,
-            rdp_w: rdp_w.max(1) as f64,
-            rdp_h: rdp_h.max(1) as f64,
+            rdp_w: rdp_w.max(1),
+            rdp_h: rdp_h.max(1),
+            content_rect: None,
         })))
     }
 
     pub fn map(&self, rdp_x: u16, rdp_y: u16) -> (u16, u16) {
         let s = self.0.lock().unwrap();
-        let mac_x = (rdp_x as f64 * s.logical_w / s.rdp_w) as u16;
-        let mac_y = (rdp_y as f64 * s.logical_h / s.rdp_h) as u16;
-        (mac_x, mac_y)
+        let (left, top, width, height) = match &s.content_rect {
+            Some(rect) => (rect.x, rect.y, rect.width, rect.height),
+            None => (0, 0, u32::from(s.rdp_w), u32::from(s.rdp_h)),
+        };
+        let map_axis = |point: u16, origin: u32, extent: u32, logical: f64| {
+            // Use the pixel center when a remote pixel covers more than one logical point.
+            let offset = f64::from(point) - f64::from(origin) + 0.5;
+            (offset * logical / f64::from(extent)).clamp(0.0, (logical - 1.0).max(0.0)) as u16
+        };
+        (
+            map_axis(rdp_x, left, width, s.logical_w),
+            map_axis(rdp_y, top, height, s.logical_h),
+        )
+    }
+
+    pub fn update_capture_rect(&self, width: u32, height: u32, rect: Rect) {
+        let mut s = self.0.lock().unwrap();
+        if (width, height) == (u32::from(s.rdp_w), u32::from(s.rdp_h))
+            && s.content_rect.as_ref() != Some(&rect)
+        {
+            tracing::info!(
+                x = rect.x, y = rect.y, width = rect.width, height = rect.height,
+                "Mouse coordinates aligned to captured content"
+            );
+            s.content_rect = Some(rect);
+        }
     }
 
     /// Clamp an RDP desktop position (e.g. last position + relative delta) into the desktop.
     pub fn clamp_rdp(&self, x: i32, y: i32) -> (u16, u16) {
         let s = self.0.lock().unwrap();
-        let clamp = |v: i32, max: f64| v.clamp(0, (max as i32 - 1).max(0)) as u16;
+        let clamp = |v: i32, max: u16| v.clamp(0, i32::from(max) - 1) as u16;
         (clamp(x, s.rdp_w), clamp(y, s.rdp_h))
     }
 
     /// RDP pixels per macOS logical point (horizontal).
     pub fn scale(&self) -> f64 {
         let s = self.0.lock().unwrap();
-        s.rdp_w / s.logical_w.max(1.0)
+        f64::from(s.rdp_w) / s.logical_w.max(1.0)
     }
 
     pub fn update_rdp_size(&self, rdp_w: u16, rdp_h: u16) {
         let mut s = self.0.lock().unwrap();
         let old_w = s.rdp_w;
         let old_h = s.rdp_h;
-        s.rdp_w = rdp_w.max(1) as f64;
-        s.rdp_h = rdp_h.max(1) as f64;
+        s.rdp_w = rdp_w.max(1);
+        s.rdp_h = rdp_h.max(1);
+        s.content_rect = None;
         tracing::info!(
             new_rdp_w = rdp_w, new_rdp_h = rdp_h,
             old_rdp_w = old_w, old_rdp_h = old_h,
@@ -195,7 +218,26 @@ impl RdpServerInputHandler for MacInputHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::MouseCoordMapper;
+    use super::{MouseCoordMapper, Rect};
+
+    #[test]
+    fn clicks_follow_content_across_letterbox_resize_and_fallback() {
+        let m = MouseCoordMapper::new(1680, 1050, 2560, 1440);
+        m.update_capture_rect(2560, 1440, Rect { x: 128, y: 0, width: 2304, height: 1440 });
+        assert_eq!(m.map(128, 0), (0, 0));
+        assert_eq!(m.map(1280, 720), (840, 525));
+        assert_eq!(m.map(2431, 1439), (1679, 1049));
+        assert_eq!(m.map(2559, 1439), (1679, 1049));
+
+        m.update_rdp_size(1280, 960);
+        m.update_capture_rect(1280, 960, Rect { x: 0, y: 80, width: 1280, height: 800 });
+        assert_eq!(m.map(0, 80), (0, 0));
+        assert_eq!(m.map(640, 480), (840, 525));
+        assert_eq!(m.map(1279, 959), (1679, 1049));
+
+        m.update_capture_rect(1280, 960, Rect { x: 0, y: 0, width: 1280, height: 960 });
+        assert_eq!(m.map(0, 80), (0, 88));
+    }
 
     #[test]
     fn relative_moves_clamp_to_desktop() {

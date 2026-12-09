@@ -62,10 +62,10 @@ impl Sequence for FinalizationSequence {
     fn next_pdu_hint(&self) -> Option<&dyn ironrdp_pdu::PduHint> {
         match &self.state {
             FinalizationState::Consumed => None,
-            FinalizationState::WaitSynchronize => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitControlCooperate => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitRequestControl => Some(&ironrdp_pdu::X224Hint),
-            FinalizationState::WaitFontList => Some(&ironrdp_pdu::RdpHint),
+            FinalizationState::WaitSynchronize => Some(&crate::CheckedRdpHint::X224),
+            FinalizationState::WaitControlCooperate => Some(&crate::CheckedRdpHint::X224),
+            FinalizationState::WaitRequestControl => Some(&crate::CheckedRdpHint::X224),
+            FinalizationState::WaitFontList => Some(&crate::CheckedRdpHint::Any),
             FinalizationState::SendSynchronizeConfirm => None,
             FinalizationState::SendControlCooperateConfirm => None,
             FinalizationState::SendGrantedControlConfirm => None,

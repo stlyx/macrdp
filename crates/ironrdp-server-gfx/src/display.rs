@@ -2,7 +2,7 @@ use core::num::{NonZeroU16, NonZeroUsize};
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
-use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+pub use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_graphics::diff;
 use ironrdp_pdu::pointer::PointerPositionAttribute;
 use tracing::{debug, warn};
@@ -334,6 +334,14 @@ pub trait RdpServerDisplay: Send {
     /// Currently, there is no way for the client to negotiate resolution,
     /// so the size returned by this method will be enforced.
     async fn size(&mut self) -> DesktopSize;
+
+    /// Size to advertise for a new connection, including while another session is active.
+    async fn initial_size(&mut self) -> DesktopSize {
+        self.size().await
+    }
+
+    /// Reset any session-local dimensions before activating a new connection.
+    fn reset_session_size(&mut self) {}
 
     /// Return a display updates receiver
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>>;

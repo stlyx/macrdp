@@ -7,6 +7,7 @@ pub use {tokio, tokio_rustls};
 
 mod macros;
 
+mod admission;
 mod builder;
 mod capabilities;
 mod clipboard;

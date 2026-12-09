@@ -12,6 +12,7 @@ mod channel_connection;
 mod connection;
 pub mod credssp;
 mod finalization;
+mod framing;
 mod util;
 
 pub use ironrdp_connector::DesktopSize;
@@ -20,6 +21,7 @@ use ironrdp_pdu::nego;
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{Acceptor, AcceptorResult, AcceptorState};
 pub use self::finalization::{FinalizationSequence, FinalizationState};
+pub use self::framing::CheckedRdpHint;
 use crate::credssp::resolve_generator;
 
 pub enum BeginResult<S>
@@ -41,7 +43,11 @@ where
             let result = if security.is_empty() {
                 BeginResult::Continue(framed)
             } else {
-                BeginResult::ShouldUpgrade(framed.into_inner_no_leftover())
+                let (stream, leftover) = framed.into_inner();
+                if !leftover.is_empty() {
+                    return Err(general_err!("unexpected bytes before the TLS upgrade"));
+                }
+                BeginResult::ShouldUpgrade(stream)
             };
 
             return Ok(result);

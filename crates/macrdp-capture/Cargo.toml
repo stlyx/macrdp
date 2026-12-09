@@ -8,5 +8,8 @@ anyhow.workspace = true
 tracing.workspace = true
 bytes.workspace = true
 tokio.workspace = true
-screencapturekit = { version = "1.5", features = ["macos_14_0"] }
+# configure_stream_colors relies on this version's transparent config pointer.
+screencapturekit = { version = "=1.5.4", features = ["macos_14_0"] }
 core-graphics = "0.25"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "objc2"] }

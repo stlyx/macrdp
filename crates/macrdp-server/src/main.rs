@@ -74,7 +74,10 @@ async fn main() -> Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(log_level));
 
-    let log_path = std::env::current_dir().unwrap_or_default().join("macrdp.log");
+    let log_dir = cli.config.as_deref().and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let log_path = log_dir.join("macrdp.log");
     let log_file = std::fs::File::create(&log_path)?;
 
     use tracing_subscriber::layer::SubscriberExt;
@@ -92,7 +95,11 @@ async fn main() -> Result<()> {
 
     eprintln!("Log file: {}", log_path.display());
 
-    tracing::info!(?config, "macrdp server starting");
+    tracing::info!(
+        port = config.port,
+        frame_rate = config.frame_rate,
+        "macrdp server starting"
+    );
 
     // Create shared performance stats (enabled via --perf flag)
     let perf_stats = if cli.perf {

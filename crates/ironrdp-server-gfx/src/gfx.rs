@@ -9,7 +9,7 @@ use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::vc::dvc::gfx::{
     Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, CapabilitiesV10Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV81Flags,
-    CapabilitySet, ClientPdu, Codec1Type, CreateSurfacePdu, EndFramePdu, Encoding,
+    CapabilitySet, ClientPdu, Codec1Type, CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, Encoding,
     MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat, QuantQuality, QueueDepth, ResetGraphicsPdu,
     ServerPdu, StartFramePdu, Timestamp,
 };
@@ -279,6 +279,8 @@ pub struct GfxState {
     /// Client sent Suppress Output PDU without a rect (window minimized): stop encoding
     /// display updates until it allows them again (MS-RDPBCGR 2.2.11.3.1).
     pub output_suppressed: bool,
+    /// Coalesces client requests to repaint the desktop.
+    pub refresh_requested: bool,
     /// Instantaneous bitrate tracking (per-frame Mbps samples since last log)
     bitrate_samples: Vec<f64>,
     bitrate_max: f64,
@@ -299,9 +301,8 @@ pub struct GfxState {
     /// Negotiated pointer side limit (px): 32 unless the client's LargePointer capability set
     /// (MS-RDPBCGR 2.2.7.2.7) allows more, capped at the server-advertised 96. Per-session.
     pub max_pointer_size: u32,
-    /// Signalled whenever `output_suppressed` changes so the display stream wakes up
-    /// immediately instead of waiting for the next capture event.
-    pub suppress_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the display stream for output suppression changes and repaint requests.
+    pub output_notify: Arc<tokio::sync::Notify>,
 }
 
 impl GfxState {
@@ -329,6 +330,7 @@ impl GfxState {
             start_time: None,
             peer_addr: None,
             output_suppressed: false,
+            refresh_requested: false,
             bitrate_samples: Vec::new(),
             bitrate_max: 0.0,
             bitrate_min: f64::MAX,
@@ -340,7 +342,7 @@ impl GfxState {
             chroma_mode: None,
             max_qp: None,
             max_pointer_size: 32,
-            suppress_notify: Arc::new(tokio::sync::Notify::new()),
+            output_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -462,7 +464,7 @@ impl GfxState {
         fresh.encoder_pref = self.encoder_pref.take();
         fresh.chroma_mode = self.chroma_mode.take();
         fresh.max_qp = self.max_qp;
-        fresh.suppress_notify = Arc::clone(&self.suppress_notify);
+        fresh.output_notify = Arc::clone(&self.output_notify);
         *self = fresh;
     }
 
@@ -719,6 +721,11 @@ impl GfxHandler {
                 old_w = state.width, old_h = state.height, new_w = width, new_h = height,
                 "GFX resolution changed, rebuilding surface"
             );
+            push_pdu(out, &ServerPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 0 }))?;
+            // The reset discards old frames. Keep frame IDs monotonic for late ACKs.
+            state.last_ack_frame = state.frame_id;
+            state.pending_acks = 0;
+            state.frame_send_times.fill(None);
             state.surface_created = false;
         }
         if state.surface_created {

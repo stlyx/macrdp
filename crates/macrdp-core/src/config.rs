@@ -45,6 +45,7 @@ impl Default for ClipboardConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    pub bind_address: Option<std::net::IpAddr>,
     pub port: u16,
     pub frame_rate: u32,
     /// Resolution width (0 = auto-detect from display)
@@ -64,9 +65,13 @@ pub struct ServerConfig {
     pub encoder: Option<String>,
     /// Chroma subsampling mode: "avc420" or "avc444" (default: "avc420")
     pub chroma_mode: Option<String>,
+    /// Offer the RDP Graphics Pipeline channel. When disabled, use legacy bitmap updates.
+    pub gfx_enabled: bool,
     /// Resolution: "auto", or "WxH" like "3840x2160" (default: "auto")
     #[serde(alias = "hidpi_scale")]
     pub resolution: Option<String>,
+    /// Follow the client window size during a session. Defaults to enabled for auto resolution.
+    pub dynamic_resolution: Option<bool>,
     /// Show cursor in capture (default: true)
     pub show_cursor: Option<bool>,
     /// How the cursor reaches the client (default: "pointer"):
@@ -93,6 +98,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            bind_address: None,
             port: 3389,
             frame_rate: 60,
             width: 0,
@@ -106,7 +112,9 @@ impl Default for ServerConfig {
             quality: None,
             encoder: None,
             chroma_mode: None,
+            gfx_enabled: true,
             resolution: None,
+            dynamic_resolution: None,
             show_cursor: None,
             cursor_mode: None,
             bitrate_mbps: None,

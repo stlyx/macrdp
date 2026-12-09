@@ -8,7 +8,7 @@ use ironrdp_connector::sspi::{self, AuthIdentity, KerberosServerConfig, Negotiat
 use ironrdp_connector::{
     custom_err, general_err, ConnectorError, ConnectorErrorKind, ConnectorResult, ServerName, Written,
 };
-use ironrdp_core::{other_err, WriteBuf};
+use ironrdp_core::{invalid_field_err, other_err, WriteBuf};
 use ironrdp_pdu::PduHint;
 use tracing::debug;
 
@@ -26,8 +26,10 @@ const CREDSSP_TS_REQUEST_HINT: CredsspTsRequestHint = CredsspTsRequestHint;
 
 impl PduHint for CredsspTsRequestHint {
     fn find_size(&self, bytes: &[u8]) -> ironrdp_core::DecodeResult<Option<(bool, usize)>> {
+        const MAX_TS_REQUEST_LEN: usize = 1024 * 1024;
         match TsRequest::read_length(bytes) {
-            Ok(length) => Ok(Some((true, length))),
+            Ok(length) if (2..=MAX_TS_REQUEST_LEN).contains(&length) => Ok(Some((true, length))),
+            Ok(_) => Err(invalid_field_err!("CredSSP", "length", "outside the supported range")),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
             Err(e) => Err(other_err!("CredsspTsRequestHint", source: e)),
         }

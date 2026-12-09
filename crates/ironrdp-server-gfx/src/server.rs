@@ -1,9 +1,11 @@
 use core::net::SocketAddr;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
+use ironrdp_acceptor::{Acceptor, AcceptorResult, CheckedRdpHint, DesktopSize};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_cliprdr::pdu::{ClipboardPdu, FileContentsRequest, OwnedFileContentsResponse};
@@ -24,18 +26,20 @@ use ironrdp_tokio::{split_tokio_framed, unsplit_tokio_framed, FramedRead, Framed
 use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, trace, warn};
 use {ironrdp_dvc as dvc, ironrdp_rdpsnd as rdpsnd};
 
+use crate::admission::{parse_resolution, AcceptedConnection, ConnectionSetup, Transport, HANDSHAKE_TIMEOUT};
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayUpdate, RdpServerDisplay};
 use crate::encoder::{UpdateEncoder, UpdateEncoderCodecs};
 use crate::gfx::{GfxHandler, GfxState};
 use crate::handler::RdpServerInputHandler;
-use crate::{builder, capabilities, SoundServerFactory};
+use crate::{builder, SoundServerFactory};
 
 #[derive(Clone)]
 pub struct RdpServerOptions {
@@ -140,19 +144,20 @@ impl dvc::DvcProcessor for AInputHandler {
 impl dvc::DvcServerProcessor for AInputHandler {}
 
 struct DisplayControlBackend {
-    display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
-}
-
-impl DisplayControlBackend {
-    fn new(display: Arc<Mutex<Box<dyn RdpServerDisplay>>>) -> Self {
-        Self { display }
-    }
+    layouts: watch::Sender<Option<DisplayControlMonitorLayout>>,
 }
 
 impl DisplayControlHandler for DisplayControlBackend {
     fn monitor_layout(&self, layout: DisplayControlMonitorLayout) {
-        let display = Arc::clone(&self.display);
-        task::spawn_blocking(move || display.blocking_lock().request_layout(layout));
+        let primary_size = layout.monitors().iter()
+            .find(|monitor| monitor.is_primary())
+            .map(|monitor| monitor.dimensions());
+        debug!(
+            target: "ironrdp_server::display_control",
+            monitors = layout.monitors().len(), ?primary_size,
+            "Received Display Control monitor layout"
+        );
+        self.layouts.send_replace(Some(layout));
     }
 }
 
@@ -227,7 +232,7 @@ pub struct RdpServer {
     cliprdr_factory: Option<Box<dyn CliprdrServerFactory>>,
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
-    creds: Option<Credentials>,
+    creds: Rc<RefCell<Option<Credentials>>>,
     local_addr: Option<SocketAddr>,
     gfx_state: Arc<std::sync::Mutex<GfxState>>,
     gfx_enabled: bool,
@@ -285,7 +290,7 @@ impl RdpServer {
             cliprdr_factory,
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
-            creds: None,
+            creds: Rc::new(RefCell::new(None)),
             local_addr: None,
             gfx_state: Arc::new(std::sync::Mutex::new(GfxState::new(0, 0, false))),
             gfx_enabled: true,
@@ -315,176 +320,172 @@ impl RdpServer {
         &self.ev_sender
     }
 
-    fn attach_channels(&mut self, acceptor: &mut Acceptor) {
-        if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
-            let backend = cliprdr_factory.build_cliprdr_backend();
-
-            let cliprdr = CliprdrServer::new(backend);
-
-            acceptor.attach_static_channel(cliprdr);
+    fn attach_channels(
+        &self,
+        channels: &mut StaticChannelSet,
+    ) -> watch::Receiver<Option<DisplayControlMonitorLayout>> {
+        if channels.get_channel_id_by_type::<CliprdrServer>().is_some() {
+            if let Some(factory) = self.cliprdr_factory.as_deref() {
+                channels.insert(CliprdrServer::new(factory.build_cliprdr_backend()));
+            }
+        }
+        if channels.get_channel_id_by_type::<RdpsndServer>().is_some() {
+            if let Some(factory) = self.sound_factory.as_deref() {
+                channels.insert(RdpsndServer::new(factory.build_backend()));
+            }
         }
 
-        if let Some(factory) = self.sound_factory.as_deref() {
-            let backend = factory.build_backend();
-
-            acceptor.attach_static_channel(RdpsndServer::new(backend));
-        }
-
-        let dcs_backend = DisplayControlBackend::new(Arc::clone(&self.display));
+        let (layout_sender, layouts) = watch::channel(None);
+        let dcs_backend = DisplayControlBackend { layouts: layout_sender };
         let mut dvc = dvc::DrdynvcServer::new()
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
             .with_dynamic_channel(DisplayControlServer::new(Box::new(dcs_backend)));
-
-        // Only register GFX channel if GFX frame sending is enabled
         if self.gfx_enabled {
-            let gfx_handler = GfxHandler::new(Arc::clone(&self.gfx_state));
-            dvc = dvc.with_dynamic_channel(gfx_handler);
-            debug!("GFX channel registered");
+            dvc = dvc.with_dynamic_channel(GfxHandler::new(Arc::clone(&self.gfx_state)));
         }
+        debug!(target: "ironrdp_server::display_control", channels = ?dvc, "Dynamic channels configured");
+        channels.insert(dvc);
+        layouts
+    }
 
-        acceptor.attach_static_channel(dvc);
+    fn connection_setup(&self) -> ConnectionSetup {
+        ConnectionSetup {
+            opts: self.opts.clone(),
+            display: Arc::clone(&self.display),
+            gfx_state: Arc::clone(&self.gfx_state),
+            credentials: Rc::clone(&self.creds),
+            clipboard: self.cliprdr_factory.is_some(),
+            sound: self.sound_factory.is_some(),
+        }
     }
 
     pub async fn run_connection(&mut self, stream: TcpStream) -> Result<()> {
-        let peer_ip = stream.peer_addr().map(|addr| addr.ip()).ok();
-        // SVC chunks are only 1600 bytes; Nagle would batch them and add latency to every frame.
-        if let Err(e) = stream.set_nodelay(true) {
-            warn!("Failed to set TCP_NODELAY: {e}");
-        }
-        let framed = TokioFramed::new(stream);
+        let peer = stream.peer_addr()?;
+        let connection = self.connection_setup().handshake(stream, peer).await?;
+        let result = self.run_accepted_connection(connection).await;
+        self.static_channels = StaticChannelSet::new();
+        result
+    }
 
-        // Reset per-session GFX state for the new connection; size, avc444_enabled and all
-        // hot-updated fields (bitrate/cursor/encoder/chroma/resolution) survive the reset.
-        let pending_resolution = {
-            let mut gs = self.gfx_state.lock().unwrap();
-            gs.reset_session();
-            gs.peer_addr = peer_ip;
-            gs.resolution.take()
-        };
+    async fn run_accepted_connection(&mut self, connection: AcceptedConnection) -> Result<()> {
+        let AcceptedConnection { transport, acceptor, mut result, peer, resolution, .. } = connection;
 
-        // Apply hot-updated resolution for this new connection
-        if let Some(ref res) = pending_resolution {
-            if let Some((w, h)) = res.split_once('x').and_then(|(w, h)| {
-                Some((w.parse::<u16>().ok()?, h.parse::<u16>().ok()?))
-            }) {
-                info!(w, h, "Applying hot-updated resolution for new connection");
-                // Use set_size (bypasses fixed_resolution check, since this is server-initiated)
-                self.display.lock().await.set_size(w, h);
-                let mut gs = self.gfx_state.lock().unwrap();
-                gs.width = w;
-                gs.height = h;
+        // The old session has ended before any shared desktop state or backend is changed.
+        {
+            let mut gfx = self.gfx_state.lock().unwrap();
+            gfx.reset_session();
+            gfx.peer_addr = Some(peer.ip());
+            if gfx.resolution == resolution {
+                gfx.resolution = None;
             }
         }
+        if let Some(size) = resolution.as_deref().and_then(parse_resolution) {
+            info!(width = size.width, height = size.height, "Applying hot-updated resolution for new connection");
+            self.display.lock().await.set_size(size.width, size.height);
+        } else {
+            self.display.lock().await.reset_session_size();
+        }
 
-        let size = self.display.lock().await.size().await;
-        let capabilities = capabilities::capabilities(&self.opts, size);
-        let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
-
-        self.attach_channels(&mut acceptor);
-
-        let res = ironrdp_acceptor::accept_begin(framed, &mut acceptor)
-            .await
-            .context("accept_begin failed")?;
-
-        match res {
-            BeginResult::ShouldUpgrade(stream) => {
-                let tls_acceptor = match &self.opts.security {
-                    RdpServerSecurity::Tls(acceptor) => acceptor,
-                    RdpServerSecurity::Hybrid((acceptor, _)) => acceptor,
-                    RdpServerSecurity::None => unreachable!(),
-                };
-                let accept = match tls_acceptor.accept(stream).await {
-                    Ok(accept) => accept,
-                    Err(e) => {
-                        warn!("Failed to TLS accept: {}", e);
-                        return Ok(());
-                    }
-                };
-                let mut framed = TokioFramed::new(accept);
-
-                acceptor.mark_security_upgrade_as_done();
-
-                if let RdpServerSecurity::Hybrid((_, pub_key)) = &self.opts.security {
-                    // how to get the client name?
-                    // doesn't seem to matter yet
-                    let client_name = framed.get_inner().0.get_ref().0.peer_addr()?.to_string();
-
-                    ironrdp_acceptor::accept_credssp(
-                        &mut framed,
-                        &mut acceptor,
-                        &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
-                        client_name.into(),
-                        pub_key.clone(),
-                        None,
-                    )
-                    .await?;
-                }
-
-                let framed = self.accept_finalize(framed, acceptor).await?;
-                debug!("Shutting down TLS connection");
-                let (mut tls_stream, _) = framed.into_inner();
-                if let Err(e) = tls_stream.shutdown().await {
-                    debug!(?e, "TLS shutdown error");
-                }
+        let mut layouts = self.attach_channels(&mut result.static_channels);
+        info!(%peer, "Starting authenticated RDP session");
+        match transport {
+            Transport::Plain(framed) => {
+                self.run_session(framed, acceptor, result, &mut layouts).await?;
             }
-
-            BeginResult::Continue(framed) => {
-                self.accept_finalize(framed, acceptor).await?;
+            Transport::Tls(framed) => {
+                let framed = self.run_session(framed, acceptor, result, &mut layouts).await?;
+                let (mut stream, _) = framed.into_inner();
+                let _ = timeout(std::time::Duration::from_secs(1), stream.shutdown()).await;
             }
-        };
-
+        }
         Ok(())
     }
 
     pub async fn run(&mut self) -> Result<()> {
         let listener = TcpListener::bind(self.opts.addr).await?;
         let local_addr = listener.local_addr()?;
-
-        debug!("Listening for connections on {local_addr}");
+        debug!(%local_addr, "Listening for connections");
         self.local_addr = Some(local_addr);
 
+        let setup = self.connection_setup();
+        let (accepted, mut incoming) = mpsc::channel(1);
+        tokio::select! {
+            result = setup.accept_connections(listener, accepted) => result,
+            () = self.serve_connections(&mut incoming) => Ok(()),
+        }
+    }
+
+    async fn serve_connections(&mut self, incoming: &mut mpsc::Receiver<AcceptedConnection>) {
+        let events = Arc::clone(&self.ev_receiver);
+        let credentials = Rc::clone(&self.creds);
+        let mut next = None;
         loop {
-            let ev_receiver = Arc::clone(&self.ev_receiver);
-            let mut ev_receiver = ev_receiver.lock().await;
-            tokio::select! {
-                Some(event) = ev_receiver.recv() => {
-                    match event {
-                        ServerEvent::Quit(reason) => {
-                            debug!("Got quit event {reason}");
-                            break;
+            let candidate = match next.take() {
+                Some(candidate) => candidate,
+                None => {
+                    tokio::select! {
+                        candidate = next_authenticated(incoming, &credentials) => {
+                            let Some(candidate) = candidate else { return; };
+                            candidate
                         }
-                        ServerEvent::GetLocalAddr(tx) => {
-                            let _ = tx.send(self.local_addr);
-                        }
-                        ServerEvent::SetCredentials(creds) => {
-                            self.set_credentials(Some(creds));
-                        }
-                        ev => {
-                            debug!("Unexpected event {:?}", ev);
+                        event = async { events.lock().await.recv().await } => {
+                            let Some(event) = event else { return; };
+                            if !self.handle_idle_event(event) {
+                                return;
+                            }
+                            continue;
                         }
                     }
-                },
-                Ok((stream, peer)) = listener.accept() => {
-                    debug!(?peer, "Received connection");
-                    drop(ev_receiver);
-                    if let Err(error) = self.run_connection(stream).await {
-                        let err_str = format!("{error:#}");
-                        if err_str.contains("reset by peer") || err_str.contains("Broken pipe") {
-                            warn!("Client disconnected: {err_str}");
-                        } else {
-                            error!(?error, "Connection error");
-                        }
-                    }
-                    info!("Ready for next connection");
-                    self.static_channels = StaticChannelSet::new();
                 }
-                else => break,
+            };
+
+            let previous = candidate.peer;
+            next = tokio::select! {
+                replacement = next_authenticated(incoming, &credentials) => {
+                    let Some(replacement) = replacement else { return; };
+                    info!(%previous, replacement = %replacement.peer, "Authenticated connection replacing active RDP session");
+                    Some(replacement)
+                }
+                result = self.run_accepted_connection(candidate) => {
+                    if let Err(error) = result {
+                        warn!(%previous, error = %format_args!("{error:#}"), "RDP session ended");
+                    }
+                    None
+                }
+            };
+            self.static_channels = StaticChannelSet::new();
+
+            // Audio and clipboard messages queued by the old backends belong to that session.
+            let mut queued = events.lock().await;
+            while let Ok(event) = queued.try_recv() {
+                if !self.handle_idle_event(event) {
+                    return;
+                }
+            }
+            if next.as_ref().is_some_and(|connection| connection.credentials != *credentials.borrow()) {
+                next = None;
+            }
+            if next.is_none() {
+                info!("Ready for next connection");
             }
         }
+    }
 
-        Ok(())
+    fn handle_idle_event(&mut self, event: ServerEvent) -> bool {
+        match event {
+            ServerEvent::Quit(reason) => {
+                debug!(%reason, "Got quit event");
+                return false;
+            }
+            ServerEvent::GetLocalAddr(tx) => {
+                let _ = tx.send(self.local_addr);
+            }
+            ServerEvent::SetCredentials(creds) => self.set_credentials(Some(creds)),
+            _ => {}
+        }
+        true
     }
 
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&mut T> {
@@ -500,7 +501,7 @@ impl RdpServer {
     async fn dispatch_pdu(
         &mut self,
         action: Action,
-        bytes: bytes::BytesMut,
+        bytes: bytes::Bytes,
         writer: &mut impl FramedWrite,
         io_channel_id: u16,
         user_channel_id: u16,
@@ -768,6 +769,7 @@ impl RdpServer {
         io_channel_id: u16,
         user_channel_id: u16,
         mut encoder: UpdateEncoder,
+        layouts: &mut watch::Receiver<Option<DisplayControlMonitorLayout>>,
     ) -> Result<RunState>
     where
         R: FramedRead,
@@ -778,16 +780,11 @@ impl RdpServer {
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
+        let mut resize_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let gfx_state = Arc::clone(&self.gfx_state);
 
-        // Update GFX state with current desktop size
-        {
-            let size = self.display.lock().await.size().await;
-            let mut gs = self.gfx_state.lock().unwrap();
-            gs.width = size.width;
-            gs.height = size.height;
-        }
+        let display = Arc::clone(&self.display);
 
         // Get DRDYNVC channel ID for sending GFX frames
         let drdynvc_channel_id = self.get_channel_id_by_type::<dvc::DrdynvcServer>();
@@ -797,7 +794,9 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let dispatch_pdu = async move {
             loop {
-                let (action, bytes) = reader.read_pdu().await?;
+                let bytes = reader.read_by_hint(&CheckedRdpHint::Any).await?;
+                let action = Action::from_fp_output_header(bytes[0])
+                    .map_err(|action| anyhow!("invalid RDP action: {action}"))?;
                 let mut this = this.lock().await;
                 match this
                     .dispatch_pdu(action, bytes, &mut writer, io_channel_id, user_channel_id)
@@ -870,10 +869,18 @@ impl RdpServer {
             }
         };
 
+        let dispatch_resize = async move {
+            let desktop_size = next_desktop_resize(layouts, &display).await;
+            info!(width = desktop_size.width, height = desktop_size.height, "Reactivating RDP session for display resize");
+            deactivate_all(io_channel_id, user_channel_id, &mut resize_writer).await?;
+            Ok(RunState::DeactivationReactivation { desktop_size })
+        };
+
         let state = tokio::select!(
             state = dispatch_pdu => state,
             state = dispatch_display => state,
             state = dispatch_events => state,
+            state = dispatch_resize => state,
         );
 
         debug!("End of client loop: {state:?}");
@@ -885,6 +892,7 @@ impl RdpServer {
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
         result: AcceptorResult,
+        layouts: &mut watch::Receiver<Option<DisplayControlMonitorLayout>>,
     ) -> Result<RunState>
     where
         R: FramedRead,
@@ -905,6 +913,33 @@ impl RdpServer {
 
         self.static_channels = result.static_channels;
         if !result.reactivation {
+            let named_notification = result
+                .client_info_flags
+                .contains(rdp::client_info::ClientInfoFlags::LOGON_NOTIFY);
+            let long_credentials = result.capabilities.iter().any(|cap| {
+                matches!(cap, CapabilitySet::General(general)
+                    if general.extra_flags.contains(GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED))
+            });
+            let logon = logon_notification(self.creds.borrow().as_ref(), named_notification, long_credentials);
+            let info_type = logon.info_type;
+            let pdu = rdp::headers::ShareControlHeader {
+                share_id: 0,
+                pdu_source: result.user_channel_id,
+                share_control_pdu: ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+                    share_data_pdu: rdp::headers::ShareDataPdu::SaveSessionInfo(logon),
+                    stream_priority: rdp::headers::StreamPriority::Medium,
+                    compression_flags: rdp::headers::CompressionFlags::empty(),
+                    compression_type: rdp::client_info::CompressionType::K8,
+                }),
+            };
+            let message = X224(SendDataIndication {
+                initiator_id: result.user_channel_id,
+                channel_id: result.io_channel_id,
+                user_data: encode_vec(&pdu)?.into(),
+            });
+            writer.write_all(&encode_vec(&message)?).await.context("send RDP logon notification")?;
+            info!(?info_type, "Sent RDP logon notification (Save Session Info PDU)");
+
             for (_type_id, channel, channel_id) in self.static_channels.iter_mut() {
                 debug!(?channel, ?channel_id, "Start");
                 let Some(channel_id) = channel_id else {
@@ -929,7 +964,7 @@ impl RdpServer {
                         bail!("Fastpath output not supported!");
                     }
                 }
-                CapabilitySet::Bitmap(b) => {
+                CapabilitySet::Bitmap(b) if !result.reactivation => {
                     let client_size = DesktopSize {
                         width: b.desktop_width,
                         height: b.desktop_height,
@@ -1003,7 +1038,7 @@ impl RdpServer {
             .context("failed to initialize update encoder")?;
 
         let state = self
-            .client_loop(reader, writer, result.io_channel_id, result.user_channel_id, encoder)
+            .client_loop(reader, writer, result.io_channel_id, result.user_channel_id, encoder, layouts)
             .await
             .context("client loop failure")?;
 
@@ -1090,8 +1125,19 @@ impl RdpServer {
                     let suppressed = pdu.desktop_rect.is_none();
                     let mut gs = self.gfx_state.lock().unwrap();
                     gs.output_suppressed = suppressed;
-                    gs.suppress_notify.notify_one();
+                    gs.output_notify.notify_one();
                     info!(suppressed, "Client suppress output");
+                }
+
+                rdp::headers::ShareDataPdu::RefreshRectangle(pdu) => {
+                    if !pdu.areas_to_refresh.is_empty() {
+                        debug!(target: "ironrdp_server::display_control", areas = pdu.areas_to_refresh.len(),
+                            "Client requested Refresh Rectangle");
+                        let mut gs = self.gfx_state.lock().unwrap();
+                        gs.output_suppressed = false;
+                        gs.refresh_requested = true;
+                        gs.output_notify.notify_one();
+                    }
                 }
 
                 unexpected => {
@@ -1178,46 +1224,80 @@ impl RdpServer {
         }
     }
 
-    async fn accept_finalize<S>(&mut self, mut framed: TokioFramed<S>, mut acceptor: Acceptor) -> Result<TokioFramed<S>>
+    async fn run_session<S>(
+        &mut self,
+        mut framed: TokioFramed<S>,
+        mut acceptor: Acceptor,
+        mut result: AcceptorResult,
+        layouts: &mut watch::Receiver<Option<DisplayControlMonitorLayout>>,
+    ) -> Result<TokioFramed<S>>
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         loop {
-            let (new_framed, result) = ironrdp_acceptor::accept_finalize(framed, &mut acceptor)
-                .await
-                .context("failed to accept client during finalize")?;
-
-            let (mut reader, mut writer) = split_tokio_framed(new_framed);
-
-            match self.client_accepted(&mut reader, &mut writer, result).await? {
-                RunState::Continue => {
-                    unreachable!();
-                }
+            let (mut reader, mut writer) = split_tokio_framed(framed);
+            match self.client_accepted(&mut reader, &mut writer, result, layouts).await? {
+                RunState::Continue => unreachable!(),
                 RunState::DeactivationReactivation { desktop_size } => {
-                    // No description of such behavior was found in the
-                    // specification, but apparently, we must keep the channel
-                    // state as they were during reactivation. This fixes
-                    // various state issues during client resize.
+                    // Keep the negotiated channels and their state across a resize.
                     acceptor = Acceptor::new_deactivation_reactivation(
                         acceptor,
                         core::mem::take(&mut self.static_channels),
                         desktop_size,
                     )?;
                     framed = unsplit_tokio_framed(reader, writer);
-                    continue;
+                    (framed, result) = timeout(
+                        HANDSHAKE_TIMEOUT,
+                        ironrdp_acceptor::accept_finalize(framed, &mut acceptor),
+                    )
+                    .await
+                    .context("RDP reactivation timed out")?
+                    .context("RDP reactivation failed")?;
                 }
-                RunState::Disconnect => {
-                    let final_framed = unsplit_tokio_framed(reader, writer);
-                    return Ok(final_framed);
-                }
+                RunState::Disconnect => return Ok(unsplit_tokio_framed(reader, writer)),
             }
         }
     }
 
     pub fn set_credentials(&mut self, creds: Option<Credentials>) {
-        debug!(?creds, "Changing credentials");
-        self.creds = creds
+        *self.creds.borrow_mut() = creds;
     }
+}
+
+async fn next_desktop_resize(
+    layouts: &mut watch::Receiver<Option<DisplayControlMonitorLayout>>,
+    display: &Mutex<Box<dyn RdpServerDisplay>>,
+) -> DesktopSize {
+    const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+    while layouts.changed().await.is_ok() {
+        // A drag produces several requests. Apply the most recent one once it settles.
+        while let Ok(Ok(())) = timeout(RESIZE_DEBOUNCE, layouts.changed()).await {}
+        let layout = layouts.borrow_and_update().clone();
+        if let Some(layout) = layout {
+            let mut display = display.lock().await;
+            let previous = display.size().await;
+            display.request_layout(layout);
+            let size = display.size().await;
+            if previous != size {
+                return size;
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+async fn next_authenticated(
+    incoming: &mut mpsc::Receiver<AcceptedConnection>,
+    credentials: &RefCell<Option<Credentials>>,
+) -> Option<AcceptedConnection> {
+    while let Some(connection) = incoming.recv().await {
+        if connection.credentials == *credentials.borrow() {
+            return Some(connection);
+        }
+        debug!(peer = %connection.peer, "Ignoring connection authenticated with stale credentials");
+    }
+    None
 }
 
 async fn deactivate_all(
@@ -1240,6 +1320,35 @@ async fn deactivate_all(
     let msg = encode_vec(&X224(pdu))?;
     writer.write_all(&msg).await?;
     Ok(())
+}
+
+// MS-RDPBCGR 3.3.5.10.1: report logon once, using the named form when requested.
+fn logon_notification(
+    creds: Option<&Credentials>,
+    named_notification: bool,
+    long_credentials: bool,
+) -> rdp::session_info::SaveSessionInfoPdu {
+    use rdp::session_info::{InfoData, InfoType, LogonInfo, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu};
+
+    if let Some(creds) = creds.filter(|_| named_notification) {
+        let domain = creds.domain.as_deref().unwrap_or_default();
+        let user = creds.username.as_str();
+        // ironrdp-pdu 0.7 derives UTF-16 lengths from UTF-8 byte counts. Use the plain
+        // notification when the username or domain cannot be encoded losslessly by it.
+        if user.is_ascii() && user.len() < 256 && !user.contains('\0')
+            && domain.is_ascii() && domain.len() < 26 && !domain.contains('\0')
+        {
+            let logon_info = LogonInfo { session_id: 0, user_name: user.into(), domain_name: domain.into() };
+            let (info_type, info_data) = if long_credentials {
+                (InfoType::LogonLong, InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }))
+            } else {
+                (InfoType::Logon, InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info }))
+            };
+            return SaveSessionInfoPdu { info_type, info_data };
+        }
+    }
+
+    SaveSessionInfoPdu { info_type: InfoType::PlainNotify, info_data: InfoData::PlainNotify }
 }
 
 fn encode_cliprdr_pdu(pdu: ClipboardPdu<'static>) -> SvcMessage {
@@ -1282,5 +1391,45 @@ impl<'a, W: FramedWrite> SharedWriter<'a, W> {
         Self {
             writer: Rc::new(Mutex::new(writer)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CheckedRdpHint;
+    use ironrdp_pdu::PduHint as _;
+
+    #[test]
+    fn logon_notification_round_trips_in_all_supported_formats() {
+        use super::{decode, encode_vec, logon_notification, Credentials};
+        use ironrdp_pdu::rdp::session_info::{InfoType, SaveSessionInfoPdu};
+
+        let creds = Credentials { username: "macrdp".into(), domain: None, password: String::new() };
+        for (named, long, expected) in [
+            (false, false, InfoType::PlainNotify),
+            (true, false, InfoType::Logon),
+            (true, true, InfoType::LogonLong),
+        ] {
+            let logon = logon_notification(Some(&creds), named, long);
+            assert_eq!(logon.info_type, expected);
+            assert_eq!(decode::<SaveSessionInfoPdu>(&encode_vec(&logon).unwrap()).unwrap(), logon);
+        }
+        let unsupported = Credentials { username: "远程".into(), ..creds };
+        assert_eq!(logon_notification(Some(&unsupported), true, true).info_type, InfoType::PlainNotify);
+    }
+
+    #[test]
+    fn checked_hints_reject_frames_that_do_not_cover_their_headers() {
+        assert_eq!(CheckedRdpHint::X224.find_size(&[3, 0, 0]).unwrap(), None);
+        assert!(CheckedRdpHint::X224.find_size(&[3, 0, 0, 4]).is_err());
+        assert!(CheckedRdpHint::Any.find_size(&[0, 0x80, 2]).is_err());
+        assert_eq!(
+            CheckedRdpHint::X224.find_size(&[3, 0, 0, 7]).unwrap(),
+            Some((true, 7))
+        );
+        assert_eq!(
+            CheckedRdpHint::X224.find_size(&[0, 0x80, 3]).unwrap(),
+            Some((false, 3))
+        );
     }
 }
