@@ -71,6 +71,8 @@ pub enum MouseEvent {
 /// }
 /// ```
 pub trait RdpServerInputHandler: Send {
+    /// Discard pending keystrokes when a connection is activated or reactivated.
+    fn reset_keyboard_state(&mut self) {}
     fn keyboard(&mut self, event: KeyboardEvent);
     fn mouse(&mut self, event: MouseEvent);
 }

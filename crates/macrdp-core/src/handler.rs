@@ -130,6 +130,12 @@ impl MacInputHandler {
 }
 
 impl RdpServerInputHandler for MacInputHandler {
+    fn reset_keyboard_state(&mut self) {
+        if let Some(keyboard) = &self.keyboard {
+            keyboard.reset_keyboard_state();
+        }
+    }
+
     fn keyboard(&mut self, event: KeyboardEvent) {
         let Some(kb) = &self.keyboard else { return };
 

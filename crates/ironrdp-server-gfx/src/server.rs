@@ -1235,6 +1235,7 @@ impl RdpServer {
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
         loop {
+            self.handler.lock().await.reset_keyboard_state();
             let (mut reader, mut writer) = split_tokio_framed(framed);
             match self.client_accepted(&mut reader, &mut writer, result, layouts).await? {
                 RunState::Continue => unreachable!(),

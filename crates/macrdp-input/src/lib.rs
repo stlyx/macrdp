@@ -1,5 +1,6 @@
 //! Keyboard and mouse input injection via CGEvent
 
+mod input_source;
 pub mod keyboard;
 pub mod keymap;
 pub mod mouse;
