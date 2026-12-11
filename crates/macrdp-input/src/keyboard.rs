@@ -1,5 +1,7 @@
 use anyhow::Result;
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode};
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, KeyCode,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -41,6 +43,33 @@ impl CapsLock {
     }
 }
 
+fn flags_for_key(mut flags: CGEventFlags, keycode: CGKeyCode) -> CGEventFlags {
+    // RDP has no mapped Fn key. Inherited Fn can turn letters into shortcuts.
+    flags.remove(CGEventFlags::CGEventFlagSecondaryFn);
+
+    // CGEvent inherits the HID flags from the previous key. macOS marks
+    // arrow keys as NumericPad too, so a following punctuation key can
+    // otherwise look like keypad input to an input method.
+    flags.set(
+        CGEventFlags::CGEventFlagNumericPad,
+        matches!(
+            keycode,
+            KeyCode::ANSI_KEYPAD_DECIMAL
+                | KeyCode::ANSI_KEYPAD_MULTIPLY
+                | KeyCode::ANSI_KEYPAD_PLUS
+                | KeyCode::ANSI_KEYPAD_DIVIDE
+                | KeyCode::ANSI_KEYPAD_ENTER
+                | KeyCode::ANSI_KEYPAD_MINUS
+                | KeyCode::ANSI_KEYPAD_EQUAL..=KeyCode::ANSI_KEYPAD_7
+                | KeyCode::ANSI_KEYPAD_8
+                | KeyCode::ANSI_KEYPAD_9
+                | KeyCode::JIS_KEYPAD_COMMA
+                | KeyCode::LEFT_ARROW..=KeyCode::UP_ARROW
+        ),
+    );
+    flags
+}
+
 pub struct KeyboardInjector {
     caps_lock: Mutex<CapsLock>,
 }
@@ -61,12 +90,8 @@ impl KeyboardInjector {
             .map_err(|_| anyhow::anyhow!("Failed to create CGEventSource"))
     }
 
-    fn post(event: &CGEvent) {
-        // RDP has no mapped Fn key. An inherited macOS Fn flag can turn a
-        // remote letter into a system shortcut before the app receives it.
-        let mut flags = event.get_flags();
-        flags.remove(CGEventFlags::CGEventFlagSecondaryFn);
-        event.set_flags(flags);
+    fn post(event: &CGEvent, keycode: CGKeyCode) {
+        event.set_flags(flags_for_key(event.get_flags(), keycode));
         event.post(CGEventTapLocation::HID);
     }
 
@@ -98,7 +123,7 @@ impl KeyboardInjector {
         flags.set(caps, enable);
         event.set_flags(flags);
         event.set_type(CGEventType::FlagsChanged);
-        Self::post(&event);
+        Self::post(&event, CAPS_LOCK_KEYCODE);
         Ok(())
     }
 
@@ -119,7 +144,7 @@ impl KeyboardInjector {
         let event = CGEvent::new_keyboard_event(source, keycode as CGKeyCode, pressed)
             .map_err(|_| anyhow::anyhow!("Failed to create keyboard event"))?;
 
-        Self::post(&event);
+        Self::post(&event, keycode);
         tracing::trace!(scancode, keycode, pressed, "Keyboard event injected");
         Ok(())
     }
@@ -134,7 +159,7 @@ impl KeyboardInjector {
             event.set_string_from_utf16_unchecked(&[ch]);
         }
 
-        Self::post(&event);
+        Self::post(&event, 0);
         Ok(())
     }
 }
@@ -142,6 +167,20 @@ impl KeyboardInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keypad_flag_depends_on_the_current_key() {
+        let keypad = CGEventFlags::CGEventFlagNumericPad;
+        let shift = CGEventFlags::CGEventFlagShift;
+        let inherited = keypad | shift | CGEventFlags::CGEventFlagSecondaryFn;
+
+        for key in [KeyCode::ANSI_COMMA, KeyCode::ANSI_PERIOD, KeyCode::ANSI_A] {
+            assert_eq!(flags_for_key(inherited, key), shift);
+        }
+        for key in [KeyCode::ANSI_KEYPAD_DECIMAL, KeyCode::LEFT_ARROW] {
+            assert_eq!(flags_for_key(shift, key), shift | keypad);
+        }
+    }
 
     #[test]
     fn short_caps_lock_press_switches_input_source_once() {
