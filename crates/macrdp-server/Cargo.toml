@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 macrdp-core = { path = "../macrdp-core" }
+core-foundation = "0.10"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

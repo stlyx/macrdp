@@ -1,9 +1,8 @@
 use anyhow::{ensure, Result};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
-    base::{CFType, CFTypeRef, TCFType},
-    boolean::CFBoolean,
-    dictionary::{CFDictionary, CFDictionaryRef},
+    base::{CFEqual, CFType, CFTypeRef, TCFType},
+    dictionary::CFDictionaryRef,
     string::{CFString, CFStringRef},
 };
 use core_foundation_sys::number::kCFBooleanTrue;
@@ -14,6 +13,7 @@ extern "C" {
     static kTISPropertyInputSourceCategory: CFStringRef;
     static kTISPropertyInputSourceID: CFStringRef;
     static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
+    static kTISPropertyInputSourceIsEnabled: CFStringRef;
     static kTISPropertyInputSourceIsSelectCapable: CFStringRef;
 
     fn TISCopyCurrentKeyboardInputSource() -> CFTypeRef;
@@ -32,10 +32,10 @@ pub(super) fn switch(previous_non_ascii: &mut Option<String>) -> Result<bool> {
     }
     let current = unsafe { CFType::wrap_under_create_rule(current) };
     let ascii = unsafe {
-        TISGetInputSourceProperty(
+        source_flag(
             current.as_CFTypeRef(),
             kTISPropertyInputSourceIsASCIICapable,
-        ) == kCFBooleanTrue.cast()
+        )
     };
 
     if !ascii {
@@ -49,38 +49,43 @@ pub(super) fn switch(previous_non_ascii: &mut Option<String>) -> Result<bool> {
         return Ok(true);
     }
 
-    let filter = unsafe {
-        CFDictionary::from_CFType_pairs(&[
-            (
-                CFString::wrap_under_get_rule(kTISPropertyInputSourceCategory),
-                CFString::wrap_under_get_rule(kTISCategoryKeyboardInputSource).as_CFType(),
-            ),
-            (
-                CFString::wrap_under_get_rule(kTISPropertyInputSourceIsASCIICapable),
-                CFBoolean::false_value().as_CFType(),
-            ),
-            (
-                CFString::wrap_under_get_rule(kTISPropertyInputSourceIsSelectCapable),
-                CFBoolean::true_value().as_CFType(),
-            ),
-        ])
-    };
-    let sources = unsafe { TISCreateInputSourceList(filter.as_concrete_TypeRef(), false) };
+    // Filter the active list ourselves. A TIS property dictionary can match
+    // cached modes that are absent from the user's enabled input sources.
+    let sources = unsafe { TISCreateInputSourceList(std::ptr::null(), false) };
     if sources.is_null() {
         return Ok(false);
     }
     let sources = unsafe { CFArray::<CFTypeRef>::wrap_under_create_rule(sources) };
-    let preferred = previous_non_ascii.as_deref().and_then(|id| {
-        sources
-            .iter()
-            .map(|source| *source)
-            .find(|&source| source_id(source).as_deref() == Some(id))
-    });
-    let Some(target) = preferred.or_else(|| sources.get(0).map(|source| *source)) else {
+    let mut candidates = sources
+        .iter()
+        .map(|source| *source)
+        .filter(|&source| is_non_ascii_keyboard_source(source));
+    let Some(first) = candidates.next() else {
         return Ok(false);
+    };
+    let target = match previous_non_ascii.as_deref() {
+        Some(id) if source_id(first).as_deref() != Some(id) => candidates
+            .find(|&source| source_id(source).as_deref() == Some(id))
+            .unwrap_or(first),
+        _ => first,
     };
     select(target)?;
     Ok(true)
+}
+
+fn source_flag(source: CFTypeRef, property: CFStringRef) -> bool {
+    unsafe { TISGetInputSourceProperty(source, property) == kCFBooleanTrue.cast() }
+}
+
+fn is_non_ascii_keyboard_source(source: CFTypeRef) -> bool {
+    unsafe {
+        let category = TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory);
+        !category.is_null()
+            && CFEqual(category, kTISCategoryKeyboardInputSource.cast()) != 0
+            && source_flag(source, kTISPropertyInputSourceIsEnabled)
+            && source_flag(source, kTISPropertyInputSourceIsSelectCapable)
+            && !source_flag(source, kTISPropertyInputSourceIsASCIICapable)
+    }
 }
 
 fn source_id(source: CFTypeRef) -> Option<String> {

@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoop};
 use macrdp_core::{ServerConfig, ServerEventHandler, ServerStatus};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::{interval, MissedTickBehavior};
 
 #[derive(Parser, Debug)]
 #[command(name = "macrdp", about = "macOS RDP Server")]
@@ -64,6 +67,17 @@ impl ServerEventHandler for CliHandler {
     }
 }
 
+async fn service_macos_run_loop() {
+    // Text Input Sources caches the selection and processes changes on the
+    // process's main run loop. The CLI has no AppKit event loop to service it.
+    let mut tick = interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::ZERO, false);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -121,7 +135,7 @@ async fn main() -> Result<()> {
     tracing::info!(port = handle.port(), "RDP server listening");
     tracing::info!("Connect using an RDP client (e.g., Windows mstsc or Microsoft Remote Desktop)");
 
-    // Run until Ctrl-C or server-thread exit; print perf summary if enabled
+    // Poll the macOS run loop here so it always runs on the main thread.
     let result = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("Received Ctrl-C — shutting down");
@@ -131,6 +145,7 @@ async fn main() -> Result<()> {
             let msg = handler.error.lock().unwrap().take().unwrap_or_default();
             Err(anyhow::anyhow!("RDP server error: {msg}"))
         }
+        _ = service_macos_run_loop() => unreachable!(),
     };
 
     handle.stop().await?;
